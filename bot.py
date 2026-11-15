@@ -679,13 +679,41 @@ async def check_restricted_members():
 
             time_restricted = now - restricted_start
             if time_restricted >= VERIFICATION_TIMEOUT:
+                dm_failed = False
                 try:
                     await member.send(
-                        f"You have been removed from **{guild.name}** because you did not complete verification within {VERIFICATION_TIMEOUT_MINUTES} minutes.\n"
-                        f"You may rejoin when you are ready to complete verification: {VERIFICATION_FORM_URL}"
+                        f"You have been removed from **{guild.name}** automatically after {VERIFICATION_TIMEOUT_MINUTES} minutes.\n"
+                        f"This is **not a rejection**. It is a measure to prevent bots from accessing DMs after the 10 minute join window.\n\n"
+                        f"If you did not get the chance to, please complete the verification form: {VERIFICATION_FORM_URL}\n\n"
+                        "Feel free to rejoin at any time, but it may take some time to review the application, so **try joining the server again after a day at most**."
+                        "The bot will also try to DM you to tell you when you're verified."
                     )
-                except discord.HTTPException:
-                    pass
+                except discord.HTTPException as e:
+                    print(f"Failed to DM verification info to {member}: {e}")
+                    dm_failed = True
+
+                if dm_failed:
+                    # in hopes that maybe this will show up as a mobile notification before they get kicked
+                    member_info_channel = client.member_info_channels.get(guild.id)
+                    if member_info_channel:
+                        try:
+                            allowed_mentions = AllowedMentions(users=[member])
+                            await member_info_channel.send(
+                                f"You have been removed from **{guild.name}** automatically after {VERIFICATION_TIMEOUT_MINUTES} minutes.\n"
+                                f"This is **not a rejection**. It is a measure to prevent bots from accessing DMs after the 10 minute join window.\n\n"
+                                f"If you did not get the chance to, please complete the verification form: {VERIFICATION_FORM_URL}\n\n"
+                                "Feel free to rejoin at any time, but it may take some time to review the application, so **try joining the server again after a day at most**."
+                                "The bot will also try to DM you to tell you when you're verified.",
+                                allowed_mentions=allowed_mentions,
+                            )
+                        except discord.Forbidden:
+                            print(
+                                f"Missing permissions to send kick message in {member_info_channel.name} ({guild.name})."
+                            )
+                        except discord.HTTPException as e:
+                            print(
+                                f"Failed to send kick message in {member_info_channel.name} ({guild.name}): {e}"
+                            )
 
                 try:
                     await member.kick(reason="Verification timeout")
@@ -775,8 +803,13 @@ async def on_member_join(member: discord.Member):
     try:
         await member.send(
             f"Welcome to **{guild.name}**!\n\n"
-            f"To access the server, please complete verification within {VERIFICATION_TIMEOUT_MINUTES} minutes:\n"
-            f"{VERIFICATION_FORM_URL}"
+            f"To access the server, please complete the verification form:\n"
+            f"{VERIFICATION_FORM_URL}\n\n"
+            f"Please note that you will be **automatically kicked after {VERIFICATION_TIMEOUT_MINUTES} minutes** of joining the server,"
+            "if you are not approved yet. This is **not a rejection**. It is a measure to prevent bots from accessing server info and"
+            "DMs after the 10 minute join window. Feel free to rejoin if you didn't get a chance to verify yet."
+            "It may take some time to review the application, so **try joining the server again after a day at most**."
+            "The bot will also try to DM you to tell you when you're verified."
         )
     except discord.Forbidden:
         dm_failed = True
@@ -790,8 +823,13 @@ async def on_member_join(member: discord.Member):
             try:
                 allowed_mentions = AllowedMentions(users=[member])
                 await member_info_channel.send(
-                    f"Welcome {member.mention}! To access **{guild.name}**, please complete verification within {VERIFICATION_TIMEOUT_MINUTES} minutes:\n"
-                    f"{VERIFICATION_FORM_URL}",
+                    f"Welcome {member.mention}! To access **{guild.name}**, please complete the verification form:\n"
+                    f"{VERIFICATION_FORM_URL}\n\n"
+                    f"Please note that you will be **automatically kicked after {VERIFICATION_TIMEOUT_MINUTES} minutes** of joining the server,"
+                    "if you are not approved yet. This is **not a rejection**. It is a measure to prevent bots from accessing server info and"
+                    "DMs after the 10 minute join window. Feel free to rejoin if you didn't get a chance to verify yet."
+                    "It may take some time to review the application, so **try joining the server again after a day at most**."
+                    "The bot will also try to DM you to tell you when you're verified.",
                     allowed_mentions=allowed_mentions,
                 )
             except discord.Forbidden:
@@ -933,6 +971,7 @@ async def approve_command(
                     f"You have been approved in **{guild.name}**. If you were automatically kicked within the {VERIFICATION_TIMEOUT_MINUTES} minute timeout, you can now rejoin."
                 )
             except Exception:
+                traceback.print_exc()
                 details.append("failed to notify user of approval")
     else:
         details.append("failed to find user to notify")
