@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
 import os
+import re
 import string
 import traceback
 from typing import TYPE_CHECKING
@@ -45,6 +47,7 @@ intents.guilds = True
 intents.guild_messages = True
 intents.message_content = True
 intents.members = True
+intents.presences = True
 
 mentions = AllowedMentions.none()
 
@@ -65,6 +68,12 @@ class ThankBot(discord.Client):
         self.restricted_roles: dict[int, discord.Role] = {}
         self.verified_roles: dict[int, discord.Role] = {}
         self.member_info_channels: dict[int, discord.TextChannel] = {}
+        self.join_requests_channels: dict[int, discord.TextChannel] = {}
+        self.member_snapshots: cachetools.TTLCache[tuple[int, int], dict] = (
+            cachetools.TTLCache(
+                maxsize=1000, ttl=datetime.timedelta(days=7).total_seconds()
+            )
+        )
         self.zero_players_since: datetime.datetime | None = (
             datetime.datetime.fromtimestamp(0, tz=datetime.timezone.utc)
         )
@@ -127,6 +136,85 @@ def is_moderator_or_admin(member: discord.Member) -> bool:
 VERIFICATION_TIMEOUT_MINUTES = 10
 VERIFICATION_TIMEOUT = datetime.timedelta(minutes=VERIFICATION_TIMEOUT_MINUTES)
 VERIFICATION_FORM_URL = "https://dyno.gg/form/1750593f"
+USER_ID_FOOTER_RE = re.compile(r"User ID:\s*(\d+)")
+
+
+def extract_presence_info(member: discord.Member) -> tuple[str | None, list[str]]:
+    status_labels = {
+        discord.Status.online: "🟢 Online",
+        discord.Status.idle: "🌙 Idle",
+        discord.Status.dnd: "⛔ Do Not Disturb",
+    }
+    status_str = status_labels.get(member.status)
+    if status_str is not None:
+        platforms = []
+        if member.desktop_status != discord.Status.offline:
+            platforms.append("Desktop")
+        if member.mobile_status != discord.Status.offline:
+            platforms.append("Mobile")
+        if member.web_status != discord.Status.offline:
+            platforms.append("Web")
+        if platforms:
+            status_str = f"{status_str} ({', '.join(platforms)})"
+
+    activities: list[str] = []
+    activity_type_labels = {
+        discord.ActivityType.playing: "Playing",
+        discord.ActivityType.watching: "Watching",
+        discord.ActivityType.listening: "Listening to",
+        discord.ActivityType.competing: "Competing in",
+    }
+    for act in member.activities:
+        if isinstance(act, discord.CustomActivity):
+            emoji_str = str(act.emoji) if act.emoji else ""
+            state_str = act.name or getattr(act, "state", "") or ""
+            custom = " ".join(
+                p for p in (emoji_str, discord.utils.escape_markdown(state_str)) if p
+            ).strip()
+            if custom:
+                activities.append(f"Custom: {custom}")
+        elif isinstance(act, discord.Spotify):
+            title = discord.utils.escape_markdown(act.title)
+            artist = discord.utils.escape_markdown(act.artist)
+            activities.append(f"Listening to Spotify: {title} — {artist}")
+        elif isinstance(act, discord.Streaming):
+            name = discord.utils.escape_markdown(act.name or "")
+            activities.append(f"Streaming: {name}")
+        else:
+            prefix = activity_type_labels.get(act.type, "Activity:")
+            name = discord.utils.escape_markdown(act.name or "")
+            extra_parts = []
+            details = getattr(act, "details", None)
+            state = getattr(act, "state", None)
+            if details:
+                extra_parts.append(discord.utils.escape_markdown(str(details)))
+            if state:
+                extra_parts.append(discord.utils.escape_markdown(str(state)))
+            extra = f" ({' — '.join(extra_parts)})" if extra_parts else ""
+            if name or extra:
+                activities.append(f"{prefix} {name}{extra}".strip())
+
+    return status_str, activities
+
+
+def update_member_snapshot(member: discord.Member):
+    if member.bot:
+        return
+    key = (member.guild.id, member.id)
+    existing = client.member_snapshots.get(key, {})
+    status_str, activities = extract_presence_info(member)
+
+    nick = member.nick if member.nick is not None else existing.get("nick")
+    final_status = status_str if status_str is not None else existing.get("status")
+    final_activities = activities if activities else existing.get("activities", [])
+
+    client.member_snapshots[key] = {
+        "nick": nick,
+        "status": final_status,
+        "activities": final_activities,
+        "joined_at": member.joined_at,
+    }
+
 
 THANKING_WORDS = ["thamk", "vroom", "zoom", "nyoom"]
 FILLER_WORDS = {
@@ -277,6 +365,8 @@ def collect_from_guild(guild: discord.Guild):
     restricted_role = discord.utils.find(lambda r: r.name == "Restricted", guild.roles)
     if restricted_role:
         client.restricted_roles[guild.id] = restricted_role
+        for member in restricted_role.members:
+            update_member_snapshot(member)
 
     verified_role = discord.utils.find(lambda r: r.name == "Verified", guild.roles)
     if verified_role:
@@ -287,6 +377,12 @@ def collect_from_guild(guild: discord.Guild):
     )
     if member_info_channel:
         client.member_info_channels[guild.id] = member_info_channel
+
+    join_requests_channel = collect_channel_from_guild(
+        guild, ChannelNameCollector("join-requests")
+    )
+    if join_requests_channel:
+        client.join_requests_channels[guild.id] = join_requests_channel
 
 
 window = datetime.timedelta(hours=1)
@@ -675,6 +771,8 @@ async def check_restricted_members():
 
                 continue
 
+            update_member_snapshot(member)
+
             restricted_start = member.joined_at or now
 
             time_restricted = now - restricted_start
@@ -790,6 +888,8 @@ async def on_member_join(member: discord.Member):
     if not restricted_role:
         return
 
+    update_member_snapshot(member)
+
     try:
         await member.add_roles(restricted_role, reason="Verification required")
     except discord.Forbidden:
@@ -840,6 +940,252 @@ async def on_member_join(member: discord.Member):
                 print(
                     f"Failed to send verification message in {member_info_channel.name} ({guild.name}): {e}"
                 )
+
+
+@client.event
+async def on_presence_update(_before: discord.Member, after: discord.Member):
+    if after.bot:
+        return
+    restricted_role = client.restricted_roles.get(after.guild.id)
+    if restricted_role and restricted_role in after.roles:
+        update_member_snapshot(after)
+
+
+@client.event
+async def on_member_update(_before: discord.Member, after: discord.Member):
+    if after.bot:
+        return
+    restricted_role = client.restricted_roles.get(after.guild.id)
+    if restricted_role and restricted_role in after.roles:
+        update_member_snapshot(after)
+
+
+async def post_applicant_snapshot(message: discord.Message, target_id: int):
+    guild = message.guild
+    if not guild:
+        return
+
+    user: discord.User | None = None
+    try:
+        user = await client.fetch_user(target_id)
+    except discord.NotFound:
+        await send_with_retry(
+            message.channel,
+            f"⚠️ Could not fetch applicant profile: unknown Discord user ID `{target_id}`.",
+            reference=message.to_reference(fail_if_not_exists=False),
+            mention_author=False,
+        )
+        return
+    except discord.HTTPException as e:
+        print(f"Failed to fetch applicant user {target_id}: {e}")
+        return
+
+    raw_user: dict = {}
+    try:
+        raw_user = await client.http.get_user(target_id)
+    except Exception as e:
+        print(f"Failed to fetch raw user payload for {target_id}: {e}")
+
+    member = guild.get_member(target_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(target_id)
+        except (discord.NotFound, discord.HTTPException):
+            member = None
+
+    snapshot = client.member_snapshots.get((guild.id, target_id))
+
+    embed_color = user.accent_color or discord.Color.blurple()
+    embed = discord.Embed(
+        title="Applicant Profile Snapshot",
+        description=f"{user.mention} (`{target_id}`)",
+        color=embed_color,
+        timestamp=datetime.datetime.now(tz=datetime.timezone.utc),
+    )
+
+    if user.discriminator and user.discriminator != "0":
+        username_str = f"{user.name}#{user.discriminator}"
+    else:
+        username_str = user.name
+    embed.add_field(
+        name="Username",
+        value=discord.utils.escape_markdown(username_str),
+        inline=True,
+    )
+
+    display_name = (
+        discord.utils.escape_markdown(user.global_name)
+        if user.global_name
+        else "*None*"
+    )
+    embed.add_field(name="Display Name", value=display_name, inline=True)
+
+    if member and member.nick:
+        embed.add_field(
+            name="Server Nickname",
+            value=discord.utils.escape_markdown(member.nick),
+            inline=True,
+        )
+    elif snapshot and snapshot.get("nick"):
+        embed.add_field(
+            name="Server Nickname",
+            value=f"{discord.utils.escape_markdown(snapshot['nick'])} *(from join)*",
+            inline=True,
+        )
+
+    created_ts = int(user.created_at.timestamp())
+    embed.add_field(
+        name="Account Created",
+        value=f"<t:{created_ts}:F>\n(<t:{created_ts}:R>)",
+        inline=False,
+    )
+
+    status_lines: list[str] = []
+    from_snapshot = False
+    if member is not None:
+        live_status, live_activities = extract_presence_info(member)
+        if live_status:
+            status_lines.append(live_status)
+        status_lines.extend(live_activities)
+
+    if not status_lines and snapshot:
+        snap_status = snapshot.get("status")
+        snap_activities = snapshot.get("activities") or []
+        if snap_status:
+            status_lines.append(snap_status)
+        status_lines.extend(snap_activities)
+        if status_lines:
+            from_snapshot = True
+
+    if status_lines:
+        status_value = "\n".join(status_lines)
+        if from_snapshot:
+            status_value += "\n*(captured while in server)*"
+        if len(status_value) > 1024:
+            status_value = status_value[:1021] + "..."
+        embed.add_field(name="Status", value=status_value, inline=False)
+
+    badges = [
+        flag.name.replace("_", " ")
+        .title()
+        .replace("Hypesquad", "HypeSquad")
+        .replace("Http", "HTTP")
+        for flag in user.public_flags.all()
+    ]
+    embed.add_field(
+        name="Badges",
+        value=", ".join(badges) if badges else "*None*",
+        inline=True,
+    )
+
+    primary_guild = raw_user.get("primary_guild") or raw_user.get("clan")
+    guild_tag_value = "*None*"
+    if (
+        isinstance(primary_guild, dict)
+        and primary_guild.get("tag")
+        and primary_guild.get("identity_enabled") is not False
+    ):
+        raw_tag = str(primary_guild["tag"]).replace("`", "")
+        tag_guild_id = primary_guild.get("identity_guild_id")
+        badge_hash = primary_guild.get("badge")
+        if tag_guild_id and badge_hash:
+            badge_url = f"https://cdn.discordapp.com/clan-badges/{tag_guild_id}/{badge_hash}.png?size=64"
+            guild_tag_value = f"[`{raw_tag}`]({badge_url}) (`{tag_guild_id}`)"
+        elif tag_guild_id:
+            guild_tag_value = f"`{raw_tag}` (`{tag_guild_id}`)"
+        else:
+            guild_tag_value = f"`{raw_tag}`"
+    embed.add_field(name="Guild Tag", value=guild_tag_value, inline=True)
+
+    embeds = [embed]
+    attachments: list[tuple[str, bytes]] = []
+
+    avatar_asset = user.display_avatar.with_size(1024)
+    avatar_ext = "gif" if user.display_avatar.is_animated() else "png"
+    avatar_filename = f"avatar_{target_id}.{avatar_ext}"
+    try:
+        avatar_bytes = await avatar_asset.read()
+        attachments.append((avatar_filename, avatar_bytes))
+        embed.set_thumbnail(url=f"attachment://{avatar_filename}")
+    except Exception as e:
+        print(f"Failed to download avatar snapshot for {target_id}: {e}")
+        embed.set_thumbnail(url=avatar_asset.url)
+
+    if member is not None and member.guild_avatar is not None:
+        guild_avatar_asset = member.guild_avatar.with_size(1024)
+        guild_avatar_ext = "gif" if member.guild_avatar.is_animated() else "png"
+        guild_avatar_filename = f"server_avatar_{target_id}.{guild_avatar_ext}"
+        try:
+            guild_avatar_bytes = await guild_avatar_asset.read()
+            attachments.append((guild_avatar_filename, guild_avatar_bytes))
+            guild_avatar_embed = discord.Embed(
+                title="Server Profile Picture Snapshot",
+                color=embed_color,
+            )
+            guild_avatar_embed.set_thumbnail(
+                url=f"attachment://{guild_avatar_filename}"
+            )
+            embeds.append(guild_avatar_embed)
+        except Exception as e:
+            print(f"Failed to download server avatar snapshot for {target_id}: {e}")
+
+    banner_source = (
+        member.guild_banner
+        if member is not None and getattr(member, "guild_banner", None)
+        else None
+    ) or user.banner
+    if banner_source is not None:
+        banner_asset = banner_source.with_size(1024)
+        banner_ext = "gif" if banner_source.is_animated() else "png"
+        banner_filename = f"banner_{target_id}.{banner_ext}"
+        try:
+            banner_bytes = await banner_asset.read()
+            attachments.append((banner_filename, banner_bytes))
+            embed.set_image(url=f"attachment://{banner_filename}")
+        except Exception as e:
+            print(f"Failed to download banner snapshot for {target_id}: {e}")
+            embed.set_image(url=banner_asset.url)
+
+    ref = message.to_reference(fail_if_not_exists=False)
+    allowed_mentions = AllowedMentions(users=[user], replied_user=False)
+    for _ in range(3):
+        try:
+            files = [
+                discord.File(io.BytesIO(data), filename=fname)
+                for fname, data in attachments
+            ]
+            await message.channel.send(
+                content=user.mention,
+                embeds=embeds,
+                files=files,
+                reference=ref,
+                mention_author=False,
+                allowed_mentions=allowed_mentions,
+                silent=True,
+            )
+            break
+        except discord.errors.DiscordServerError:
+            await asyncio.sleep(2)
+        except discord.HTTPException as e:
+            print(f"Failed to send applicant snapshot for {target_id}: {e}")
+            break
+
+
+async def handle_join_request_message(message: discord.Message):
+    for embed in message.embeds:
+        footer_text = embed.footer.text if embed.footer else ""
+        if not footer_text:
+            continue
+        is_dyno_form = (embed.url and "dyno.gg/form/" in embed.url) and (
+            embed.title and embed.title.startswith("Verification")
+        )
+        if not dyno_form:
+            continue
+        match = USER_ID_FOOTER_RE.search(footer_text)
+        if not match:
+            continue
+        target_id = int(match.group(1))
+        await post_applicant_snapshot(message, target_id)
 
 
 @client.tree.command(
@@ -1094,7 +1440,17 @@ Once you're done, tag this thread as :white_check_mark: Solved.""",
 
 @client.event
 async def on_message(message: discord.Message):
-    if message.author == client.user or message.author.bot:
+    if message.author == client.user or not message.guild:
+        return
+
+    # add join request metadata to dyno
+    if message.author.bot:
+        join_requests_channel = client.join_requests_channels.get(message.guild.id)
+        if join_requests_channel and message.channel.id == join_requests_channel.id:
+            await handle_join_request_message(message)
+            return
+
+    if message.author.bot:
         return
 
     if client.user in message.mentions:
