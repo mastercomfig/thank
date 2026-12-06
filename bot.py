@@ -69,9 +69,9 @@ class ThankBot(discord.Client):
         self.verified_roles: dict[int, discord.Role] = {}
         self.member_info_channels: dict[int, discord.TextChannel] = {}
         self.join_requests_channels: dict[int, discord.TextChannel] = {}
-        self.member_snapshots: cachetools.TTLCache[tuple[int, int], dict] = (
+        self.applicant_snapshots: cachetools.TTLCache[tuple[int, int], dict] = (
             cachetools.TTLCache(
-                maxsize=1000, ttl=datetime.timedelta(days=7).total_seconds()
+                maxsize=2000, ttl=datetime.timedelta(days=14).total_seconds()
             )
         )
         self.zero_players_since: datetime.datetime | None = (
@@ -81,6 +81,7 @@ class ThankBot(discord.Client):
         self.ended_session_messages: dict[int, discord.Message] = {}
 
     async def setup_hook(self):
+        self.add_dynamic_items(ApproveApplicantButton)
         await self.tree.sync()
 
 
@@ -197,23 +198,125 @@ def extract_presence_info(member: discord.Member) -> tuple[str | None, list[str]
     return status_str, activities
 
 
-def update_member_snapshot(member: discord.Member):
-    if member.bot:
-        return
-    key = (member.guild.id, member.id)
-    existing = client.member_snapshots.get(key, {})
-    status_str, activities = extract_presence_info(member)
+def format_username(user: discord.abc.User) -> str:
+    if user.discriminator and user.discriminator != "0":
+        return f"{user.name}#{user.discriminator}"
+    return user.name
 
-    nick = member.nick if member.nick is not None else existing.get("nick")
-    final_status = status_str if status_str is not None else existing.get("status")
-    final_activities = activities if activities else existing.get("activities", [])
 
-    client.member_snapshots[key] = {
+def update_applicant_snapshot(
+    guild_id: int,
+    user_id: int,
+    *,
+    user: discord.abc.User | None = None,
+    member: discord.Member | None = None,
+    username: str | None = None,
+    display_name: str | None = None,
+    submission_title: str | None = None,
+    submission_url: str | None = None,
+) -> dict:
+    key = (guild_id, user_id)
+    existing = client.applicant_snapshots.get(key, {})
+
+    source_user = member or user
+    final_username = (
+        format_username(source_user)
+        if source_user is not None
+        else (username or existing.get("username"))
+    )
+    final_display_name = (
+        source_user.global_name
+        if source_user is not None and source_user.global_name is not None
+        else (display_name or existing.get("display_name"))
+    )
+
+    nick = existing.get("nick")
+    final_status = existing.get("status")
+    final_activities = existing.get("activities", [])
+    joined_at = existing.get("joined_at")
+
+    if member is not None:
+        status_str, activities = extract_presence_info(member)
+        if member.nick is not None:
+            nick = member.nick
+        if status_str is not None:
+            final_status = status_str
+        if activities:
+            final_activities = activities
+        if member.joined_at is not None:
+            joined_at = member.joined_at
+
+    snapshot = {
+        "username": final_username,
+        "display_name": final_display_name,
         "nick": nick,
         "status": final_status,
         "activities": final_activities,
-        "joined_at": member.joined_at,
+        "joined_at": joined_at,
+        "submission_title": submission_title or existing.get("submission_title"),
+        "submission_url": submission_url or existing.get("submission_url"),
     }
+    client.applicant_snapshots[key] = snapshot
+    return snapshot
+
+
+def update_member_snapshot(member: discord.Member):
+    if member.bot:
+        return
+    update_applicant_snapshot(member.guild.id, member.id, member=member)
+
+
+def format_applicant_display(
+    guild_id: int,
+    user_id: int,
+    *,
+    user: discord.abc.User | None = None,
+    member: discord.Member | None = None,
+) -> str:
+    snapshot = client.applicant_snapshots.get((guild_id, user_id), {})
+    source_user = member or user
+
+    username = (
+        format_username(source_user)
+        if source_user is not None
+        else snapshot.get("username")
+    )
+    display_name = (
+        source_user.global_name
+        if source_user is not None and source_user.global_name
+        else snapshot.get("display_name")
+    )
+    nick = (
+        member.nick
+        if member is not None and member.nick
+        else snapshot.get("nick")
+    )
+    submission_title = snapshot.get("submission_title")
+    submission_url = snapshot.get("submission_url")
+
+    context_parts: list[str] = []
+    if username:
+        clean_user = username.replace("`", "")
+        if display_name and display_name != username:
+            context_parts.append(
+                f"{discord.utils.escape_markdown(display_name)} / `@{clean_user}`"
+            )
+        else:
+            context_parts.append(f"`@{clean_user}`")
+    elif display_name:
+        context_parts.append(discord.utils.escape_markdown(display_name))
+    else:
+        context_parts.append(f"`{user_id}`")
+
+    if nick and nick not in {username, display_name}:
+        context_parts.append(f"nick: {discord.utils.escape_markdown(nick)}")
+
+    if submission_title and submission_url:
+        safe_title = discord.utils.escape_markdown(submission_title)
+        context_parts.append(f"[{safe_title}](<{submission_url}>)")
+
+    mention = source_user.mention if source_user is not None else f"<@{user_id}>"
+    return f"{mention} ({', '.join(context_parts)})"
 
 
 THANKING_WORDS = ["thamk", "vroom", "zoom", "nyoom"]
@@ -975,7 +1078,12 @@ async def on_member_update(_before: discord.Member, after: discord.Member):
         update_member_snapshot(after)
 
 
-async def post_applicant_snapshot(message: discord.Message, target_id: int):
+async def post_applicant_snapshot(
+    message: discord.Message,
+    target_id: int,
+    *,
+    submission_title: str | None = None,
+):
     guild = message.guild
     if not guild:
         return
@@ -1008,7 +1116,14 @@ async def post_applicant_snapshot(message: discord.Message, target_id: int):
         except (discord.NotFound, discord.HTTPException):
             member = None
 
-    snapshot = client.member_snapshots.get((guild.id, target_id))
+    snapshot = update_applicant_snapshot(
+        guild.id,
+        target_id,
+        user=user,
+        member=member,
+        submission_title=submission_title,
+        submission_url=message.jump_url,
+    )
 
     embed_color = user.accent_color or discord.Color.blurple()
     embed = discord.Embed(
@@ -1018,10 +1133,7 @@ async def post_applicant_snapshot(message: discord.Message, target_id: int):
         timestamp=datetime.datetime.now(tz=datetime.timezone.utc),
     )
 
-    if user.discriminator and user.discriminator != "0":
-        username_str = f"{user.name}#{user.discriminator}"
-    else:
-        username_str = user.name
+    username_str = format_username(user)
     embed.add_field(
         name="Username",
         value=discord.utils.escape_markdown(username_str),
@@ -1161,6 +1273,15 @@ async def post_applicant_snapshot(message: discord.Message, target_id: int):
             print(f"Failed to download banner snapshot for {target_id}: {e}")
             embed.set_image(url=banner_asset.url)
 
+    restricted_role = client.restricted_roles.get(guild.id)
+    verified_role = client.verified_roles.get(guild.id)
+    already_approved = is_member_approved(guild.id, target_id) or (
+        member is not None
+        and (restricted_role or verified_role)
+        and (not restricted_role or restricted_role not in member.roles)
+        and (not verified_role or verified_role in member.roles)
+    )
+
     ref = message.to_reference(fail_if_not_exists=False)
     allowed_mentions = AllowedMentions(users=[user], replied_user=False)
     for _ in range(3):
@@ -1169,10 +1290,19 @@ async def post_applicant_snapshot(message: discord.Message, target_id: int):
                 discord.File(io.BytesIO(data), filename=fname)
                 for fname, data in attachments
             ]
+            view = discord.ui.View(timeout=None)
+            view.add_item(
+                ApproveApplicantButton(
+                    target_id,
+                    disabled=already_approved,
+                    label="Approved" if already_approved else "Approve",
+                )
+            )
             await message.channel.send(
                 content=user.mention,
                 embeds=embeds,
                 files=files,
+                view=view,
                 reference=ref,
                 mention_author=False,
                 allowed_mentions=allowed_mentions,
@@ -1200,7 +1330,256 @@ async def handle_join_request_message(message: discord.Message):
         if not match:
             continue
         target_id = int(match.group(1))
-        await post_applicant_snapshot(message, target_id)
+        await post_applicant_snapshot(
+            message, target_id, submission_title=embed.title
+        )
+
+
+async def run_approval(
+    interaction: discord.Interaction,
+    target_id: int,
+    target_user: discord.User | None = None,
+    *,
+    from_button: bool = False,
+) -> tuple[bool, bool]:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "This action can only be used in a server.", ephemeral=True
+        )
+        return False, False
+
+    if not is_moderator_or_admin(interaction.user):
+        await interaction.response.send_message(
+            "You do not have permission to approve members.", ephemeral=True
+        )
+        return False, False
+
+    guild = interaction.guild
+    member = guild.get_member(target_id)
+
+    if is_member_approved(guild.id, target_id):
+        display = format_applicant_display(
+            guild.id, target_id, user=target_user, member=member
+        )
+        await interaction.response.send_message(
+            f"{display} is already approved.",
+            ephemeral=True,
+            allowed_mentions=AllowedMentions.none(),
+        )
+        return True, False
+
+    restricted_role = client.restricted_roles.get(guild.id)
+    verified_role = client.verified_roles.get(guild.id)
+    if (
+        member
+        and (restricted_role or verified_role)
+        and (not restricted_role or restricted_role not in member.roles)
+        and (not verified_role or verified_role in member.roles)
+    ):
+        display = format_applicant_display(
+            guild.id, target_id, user=target_user, member=member
+        )
+        await interaction.response.send_message(
+            f"{display} is already Verified.",
+            ephemeral=True,
+            allowed_mentions=AllowedMentions.none(),
+        )
+        return True, False
+
+    await interaction.response.defer()
+
+    if not target_user:
+        try:
+            target_user = await client.fetch_user(target_id)
+        except Exception:
+            target_user = None
+
+    if not member:
+        try:
+            member = await guild.fetch_member(target_id)
+        except Exception:
+            member = None
+
+    if target_user is not None or member is not None:
+        update_applicant_snapshot(
+            guild.id, target_id, user=target_user, member=member
+        )
+
+    name_display = format_applicant_display(
+        guild.id, target_id, user=target_user, member=member
+    )
+
+    details = []
+    success = True
+    if member:
+        did_something = not restricted_role and not verified_role
+
+        if restricted_role:
+            if restricted_role in member.roles:
+                did_something = True
+                try:
+                    await member.remove_roles(
+                        restricted_role, reason=f"Member is approved"
+                    )
+                    details.append("removed **Restricted** role")
+                except discord.Forbidden:
+                    details.append(
+                        "failed to remove Restricted role (missing permissions)"
+                    )
+                    success = False
+                except discord.HTTPException as e:
+                    details.append(f"failed to remove Restricted role ({e})")
+                    success = False
+
+        if verified_role:
+            if verified_role not in member.roles:
+                did_something = True
+                try:
+                    await member.add_roles(verified_role, reason=f"Member is approved")
+                    details.append("assigned **Verified** role")
+                except discord.Forbidden:
+                    details.append(
+                        "failed to assign Verified role (missing permissions)"
+                    )
+                    success = False
+                except discord.HTTPException as e:
+                    details.append(f"failed to assign Verified role ({e})")
+                    success = False
+
+        if not did_something:
+            await interaction.followup.send(
+                f"{name_display} is already Verified.",
+                allowed_mentions=AllowedMentions.none(),
+            )
+            return True, False
+    else:
+        add_approved_member(guild.id, target_id, approved_by=interaction.user.id)
+        details.append("approval queued for next join")
+
+    if target_user:
+        if success:
+            try:
+                await target_user.send(
+                    f"You have been approved in **{guild.name}**. If you were automatically kicked within the {VERIFICATION_TIMEOUT_MINUTES} minute timeout, you can now rejoin."
+                )
+            except discord.Forbidden as e:
+                if e.code == 50278:
+                    details.append(
+                        "failed to notify user of approval (no mutual servers)"
+                    )
+                elif e.code == 50007:
+                    details.append(
+                        "failed to notify user of approval (DMs disabled or bot blocked)"
+                    )
+                else:
+                    reason = e.text or f"HTTP {e.status}"
+                    details.append(f"failed to notify user of approval ({reason})")
+            except discord.HTTPException as e:
+                reason = e.text or f"HTTP {e.status}"
+                details.append(f"failed to notify user of approval ({reason})")
+            except Exception:
+                traceback.print_exc()
+                details.append("failed to notify user of approval")
+    else:
+        details.append("failed to find user to notify")
+
+    actor_prefix = f"{interaction.user.mention} " if from_button else ""
+    if success:
+        verb = "approved" if from_button else "Approved"
+        message_text = (
+            f"{actor_prefix}{verb} {name_display}: {', '.join(details)}."
+        )
+    else:
+        verb = "failed to approve" if from_button else "Failed to approve"
+        message_text = (
+            f"{actor_prefix}{verb} {name_display}: {', '.join(details)}."
+        )
+
+    mention_users = [target_user] if target_user else []
+    await interaction.followup.send(
+        message_text,
+        allowed_mentions=AllowedMentions(users=mention_users),
+        silent=True,
+    )
+    return success, success
+
+
+class ApproveApplicantButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"approve_applicant:(?P<user_id>[0-9]+)",
+):
+    def __init__(
+        self,
+        user_id: int,
+        *,
+        disabled: bool = False,
+        label: str = "Approve",
+    ) -> None:
+        super().__init__(
+            discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.success,
+                custom_id=f"approve_applicant:{user_id}",
+                disabled=disabled,
+            )
+        )
+        self.user_id = user_id
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+        /,
+    ) -> ApproveApplicantButton:
+        return cls(int(match["user_id"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if (
+            interaction.guild
+            and interaction.message
+            and (interaction.guild.id, self.user_id)
+            not in client.applicant_snapshots
+            and interaction.message.embeds
+        ):
+            snap_embed = interaction.message.embeds[0]
+            field_map = {f.name: f.value for f in snap_embed.fields}
+            raw_uname = field_map.get("Username")
+            raw_dname = field_map.get("Display Name")
+            update_applicant_snapshot(
+                interaction.guild.id,
+                self.user_id,
+                username=raw_uname.replace("\\", "") if raw_uname else None,
+                display_name=(
+                    raw_dname.replace("\\", "")
+                    if raw_dname and raw_dname != "*None*"
+                    else None
+                ),
+            )
+
+        target_user = client.get_user(self.user_id)
+        should_disable, newly_approved = await run_approval(
+            interaction, self.user_id, target_user, from_button=True
+        )
+        if should_disable and interaction.message:
+            label = (
+                f"Approved by {interaction.user.display_name}"
+                if newly_approved
+                else "Approved"
+            )
+            if len(label) > 80:
+                label = label[:77] + "..."
+            disabled_view = discord.ui.View(timeout=None)
+            disabled_view.add_item(
+                ApproveApplicantButton(
+                    self.user_id, disabled=True, label=label
+                )
+            )
+            try:
+                await interaction.message.edit(view=disabled_view)
+            except discord.HTTPException:
+                pass
 
 
 @client.tree.command(
@@ -1255,129 +1634,7 @@ async def approve_command(
         )
         return
 
-    guild = interaction.guild
-
-    if is_member_approved(guild.id, target_id):
-        display = target_user or f"<@{target_id}>"
-        await interaction.response.send_message(
-            f"{display} is already approved.",
-            ephemeral=True,
-            allowed_mentions=AllowedMentions.none(),
-        )
-        return
-
-    member = guild.get_member(target_id)
-    restricted_role = client.restricted_roles.get(guild.id)
-    verified_role = client.verified_roles.get(guild.id)
-    if (
-        member
-        and (restricted_role or verified_role)
-        and (not restricted_role or restricted_role not in member.roles)
-        and (not verified_role or verified_role in member.roles)
-    ):
-        await interaction.response.send_message(
-            f"{member} is already Verified.", ephemeral=True
-        )
-        return
-
-    await interaction.response.defer()
-
-    if not target_user:
-        try:
-            target_user = await client.fetch_user(target_id)
-        except Exception:
-            target_user = None
-
-    if not member:
-        try:
-            member = await guild.fetch_member(target_id)
-        except Exception:
-            member = None
-
-    details = []
-    success = True
-    if member:
-        did_something = not restricted_role and not verified_role
-
-        if restricted_role:
-            if restricted_role in member.roles:
-                did_something = True
-                try:
-                    await member.remove_roles(
-                        restricted_role, reason=f"Member is approved"
-                    )
-                    details.append("removed **Restricted** role")
-                except discord.Forbidden:
-                    details.append(
-                        "failed to remove Restricted role (missing permissions)"
-                    )
-                    success = False
-                except discord.HTTPException as e:
-                    details.append(f"failed to remove Restricted role ({e})")
-                    success = False
-
-        if verified_role:
-            if verified_role not in member.roles:
-                did_something = True
-                try:
-                    await member.add_roles(verified_role, reason=f"Member is approved")
-                    details.append("assigned **Verified** role")
-                except discord.Forbidden:
-                    details.append(
-                        "failed to assign Verified role (missing permissions)"
-                    )
-                    success = False
-                except discord.HTTPException as e:
-                    details.append(f"failed to assign Verified role ({e})")
-                    success = False
-
-        if not did_something:
-            await interaction.followup.send(
-                f"{target_user or member} is already Verified.",
-                allowed_mentions=AllowedMentions.none(),
-            )
-            return
-    else:
-        add_approved_member(guild.id, target_id, approved_by=interaction.user.id)
-        details.append("approval queued for next join")
-
-    name_display = f"<@!{target_id}>"
-    if target_user:
-        name_display = target_user.mention
-        if success:
-            try:
-                await target_user.send(
-                    f"You have been approved in **{guild.name}**. If you were automatically kicked within the {VERIFICATION_TIMEOUT_MINUTES} minute timeout, you can now rejoin."
-                )
-            except discord.Forbidden as e:
-                if e.code == 50278:
-                    details.append(
-                        "failed to notify user of approval (no mutual servers)"
-                    )
-                elif e.code == 50007:
-                    details.append(
-                        "failed to notify user of approval (DMs disabled or bot blocked)"
-                    )
-                else:
-                    reason = e.text or f"HTTP {e.status}"
-                    details.append(f"failed to notify user of approval ({reason})")
-            except discord.HTTPException as e:
-                reason = e.text or f"HTTP {e.status}"
-                details.append(f"failed to notify user of approval ({reason})")
-            except Exception:
-                traceback.print_exc()
-                details.append("failed to notify user of approval")
-    else:
-        details.append("failed to find user to notify")
-
-    if success:
-        message_text = f"Approved {name_display}: {', '.join(details)}."
-    else:
-        message_text = f"Failed to approve {name_display}: {', '.join(details)}."
-
-    await interaction.followup.send(
-        message_text, allowed_mentions=AllowedMentions.none()
-    )
+    await run_approval(interaction, target_id, target_user)
 
 
 bad_chars = set("/{}\\%$[]#()-=<>|^@`*_")
