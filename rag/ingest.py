@@ -162,7 +162,16 @@ def summarize_thread(thread_name: str, messages: list) -> str:
     chain = prompt | llm
     try:
         response = retry_api_call(chain.invoke, {"thread": content})
-        return response.content
+        resp_content = response.content
+        if isinstance(resp_content, list):
+            parts = []
+            for item in resp_content:
+                if isinstance(item, str):
+                    parts.append(item)
+                elif isinstance(item, dict) and item.get("type", "text") == "text":
+                    parts.append(item.get("text", ""))
+            return "".join(parts)
+        return resp_content if isinstance(resp_content, str) else str(resp_content or "")
     except Exception as e:
         print(f"Error summarizing thread {thread_name}: {e}")
         return content[:2000]
