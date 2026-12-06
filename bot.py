@@ -504,7 +504,8 @@ async def comtress_check_job():
     await client.wait_until_ready()
     await cleanup_ended_session_messages()
     headers = {"User-Agent": "ComtressPlayerCheckerBot/1.0"}
-    async with aiohttp.ClientSession(headers=headers) as session:
+    timeout = aiohttp.ClientTimeout(total=30, connect=10)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
         while not client.is_closed():
             try:
                 async with session.get(
@@ -715,6 +716,8 @@ async def comtress_check_job():
                         print(
                             f"Failed to fetch Team Comtress servers: HTTP status {response.status}"
                         )
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                print(f"Network error checking Team Comtress players: {e}")
             except Exception as e:
                 print(f"Error checking Team Comtress players: {e}")
                 traceback.print_exc()
@@ -783,9 +786,19 @@ async def check_restricted_members():
                         f"You have been removed from **{guild.name}** automatically after {VERIFICATION_TIMEOUT_MINUTES} minutes.\n"
                         f"This is **not a rejection**. It is a measure to prevent bots from accessing DMs after the 10 minute join window.\n\n"
                         f"If you did not get the chance to, please complete the verification form: {VERIFICATION_FORM_URL}\n\n"
-                        "Feel free to rejoin at any time, but it may take some time to review the application, so **try joining the server again after a day at most**."
+                        "Feel free to rejoin at any time, but it may take some time to review the application, so **try joining the server again after a day at most**. "
                         "The bot will also try to DM you to tell you when you're verified."
                     )
+                except discord.Forbidden as e:
+                    if e.code == 50278:
+                        try:
+                            await guild.fetch_member(member.id)
+                        except discord.NotFound:
+                            guild._remove_member(member)
+                            continue
+                        except discord.HTTPException:
+                            pass
+                    dm_failed = True
                 except discord.HTTPException as e:
                     print(f"Failed to DM verification info to {member}: {e}")
                     dm_failed = True
@@ -797,10 +810,10 @@ async def check_restricted_members():
                         try:
                             allowed_mentions = AllowedMentions(users=[member])
                             await member_info_channel.send(
-                                f"You have been removed from **{guild.name}** automatically after {VERIFICATION_TIMEOUT_MINUTES} minutes.\n"
+                                f"{member.mention} You have been removed from **{guild.name}** automatically after {VERIFICATION_TIMEOUT_MINUTES} minutes.\n"
                                 f"This is **not a rejection**. It is a measure to prevent bots from accessing DMs after the 10 minute join window.\n\n"
                                 f"If you did not get the chance to, please complete the verification form: {VERIFICATION_FORM_URL}\n\n"
-                                "Feel free to rejoin at any time, but it may take some time to review the application, so **try joining the server again after a day at most**."
+                                "Feel free to rejoin at any time, but it may take some time to review the application, so **try joining the server again after a day at most**. "
                                 "The bot will also try to DM you to tell you when you're verified.",
                                 allowed_mentions=allowed_mentions,
                             )
@@ -815,6 +828,8 @@ async def check_restricted_members():
 
                 try:
                     await member.kick(reason="Verification timeout")
+                except discord.NotFound:
+                    guild._remove_member(member)
                 except discord.Forbidden:
                     print(
                         f"Missing permissions to kick {member} ({member.id}) from {guild.name}."
@@ -905,10 +920,10 @@ async def on_member_join(member: discord.Member):
             f"Welcome to **{guild.name}**!\n\n"
             f"To access the server, please complete the verification form:\n"
             f"{VERIFICATION_FORM_URL}\n\n"
-            f"Please note that you will be **automatically kicked after {VERIFICATION_TIMEOUT_MINUTES} minutes** of joining the server,"
-            "if you are not approved yet. This is **not a rejection**. It is a measure to prevent bots from accessing server info and"
-            "DMs after the 10 minute join window. Feel free to rejoin if you didn't get a chance to verify yet."
-            "It may take some time to review the application, so **try joining the server again after a day at most**."
+            f"Please note that you will be **automatically kicked after {VERIFICATION_TIMEOUT_MINUTES} minutes** of joining the server, "
+            "if you are not approved yet. This is **not a rejection**. It is a measure to prevent bots from accessing server info and "
+            "DMs after the 10 minute join window. Feel free to rejoin if you didn't get a chance to verify yet. "
+            "It may take some time to review the application, so **try joining the server again after a day at most**. "
             "The bot will also try to DM you to tell you when you're verified."
         )
     except discord.Forbidden:
@@ -925,10 +940,10 @@ async def on_member_join(member: discord.Member):
                 await member_info_channel.send(
                     f"Welcome {member.mention}! To access **{guild.name}**, please complete the verification form:\n"
                     f"{VERIFICATION_FORM_URL}\n\n"
-                    f"Please note that you will be **automatically kicked after {VERIFICATION_TIMEOUT_MINUTES} minutes** of joining the server,"
-                    "if you are not approved yet. This is **not a rejection**. It is a measure to prevent bots from accessing server info and"
-                    "DMs after the 10 minute join window. Feel free to rejoin if you didn't get a chance to verify yet."
-                    "It may take some time to review the application, so **try joining the server again after a day at most**."
+                    f"Please note that you will be **automatically kicked after {VERIFICATION_TIMEOUT_MINUTES} minutes** of joining the server, "
+                    "if you are not approved yet. This is **not a rejection**. It is a measure to prevent bots from accessing server info and "
+                    "DMs after the 10 minute join window. Feel free to rejoin if you didn't get a chance to verify yet. "
+                    "It may take some time to review the application, so **try joining the server again after a day at most**. "
                     "The bot will also try to DM you to tell you when you're verified.",
                     allowed_mentions=allowed_mentions,
                 )
@@ -1179,7 +1194,7 @@ async def handle_join_request_message(message: discord.Message):
         is_dyno_form = (embed.url and "dyno.gg/form/" in embed.url) and (
             embed.title and embed.title.startswith("Verification")
         )
-        if not dyno_form:
+        if not is_dyno_form:
             continue
         match = USER_ID_FOOTER_RE.search(footer_text)
         if not match:
@@ -1233,11 +1248,6 @@ async def approve_command(
             return
 
         target_user = client.get_user(target_id)
-        if not target_user:
-            try:
-                target_user = await client.fetch_user(target_id)
-            except Exception:
-                target_user = None
     else:
         await interaction.response.send_message(
             "Please specify a user to approve (either via the `user` picker or by providing a `user_id`).",
@@ -1248,12 +1258,36 @@ async def approve_command(
     guild = interaction.guild
 
     if is_member_approved(guild.id, target_id):
+        display = target_user or f"<@{target_id}>"
         await interaction.response.send_message(
-            f"{target_user} is already approved.", ephemeral=True
+            f"{display} is already approved.",
+            ephemeral=True,
+            allowed_mentions=AllowedMentions.none(),
         )
         return
 
     member = guild.get_member(target_id)
+    restricted_role = client.restricted_roles.get(guild.id)
+    verified_role = client.verified_roles.get(guild.id)
+    if (
+        member
+        and (restricted_role or verified_role)
+        and (not restricted_role or restricted_role not in member.roles)
+        and (not verified_role or verified_role in member.roles)
+    ):
+        await interaction.response.send_message(
+            f"{member} is already Verified.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer()
+
+    if not target_user:
+        try:
+            target_user = await client.fetch_user(target_id)
+        except Exception:
+            target_user = None
+
     if not member:
         try:
             member = await guild.fetch_member(target_id)
@@ -1263,8 +1297,6 @@ async def approve_command(
     details = []
     success = True
     if member:
-        restricted_role = client.restricted_roles.get(guild.id)
-        verified_role = client.verified_roles.get(guild.id)
         did_something = not restricted_role and not verified_role
 
         if restricted_role:
@@ -1300,8 +1332,9 @@ async def approve_command(
                     success = False
 
         if not did_something:
-            await interaction.response.send_message(
-                f"{target_user} is already Verified.", ephemeral=True
+            await interaction.followup.send(
+                f"{target_user or member} is already Verified.",
+                allowed_mentions=AllowedMentions.none(),
             )
             return
     else:
@@ -1316,6 +1349,21 @@ async def approve_command(
                 await target_user.send(
                     f"You have been approved in **{guild.name}**. If you were automatically kicked within the {VERIFICATION_TIMEOUT_MINUTES} minute timeout, you can now rejoin."
                 )
+            except discord.Forbidden as e:
+                if e.code == 50278:
+                    details.append(
+                        "failed to notify user of approval (no mutual servers)"
+                    )
+                elif e.code == 50007:
+                    details.append(
+                        "failed to notify user of approval (DMs disabled or bot blocked)"
+                    )
+                else:
+                    reason = e.text or f"HTTP {e.status}"
+                    details.append(f"failed to notify user of approval ({reason})")
+            except discord.HTTPException as e:
+                reason = e.text or f"HTTP {e.status}"
+                details.append(f"failed to notify user of approval ({reason})")
             except Exception:
                 traceback.print_exc()
                 details.append("failed to notify user of approval")
@@ -1327,7 +1375,7 @@ async def approve_command(
     else:
         message_text = f"Failed to approve {name_display}: {', '.join(details)}."
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         message_text, allowed_mentions=AllowedMentions.none()
     )
 
